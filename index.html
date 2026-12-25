@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>唤醒电脑</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; }
+  body {
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: linear-gradient(160deg, #1a2a4a 0%, #0d1526 100%);
+    color: #fff;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    min-height: 100vh; padding: 24px; text-align: center;
+  }
+  h1 { font-size: 22px; font-weight: 600; margin-bottom: 8px; letter-spacing: 1px; }
+  .sub { font-size: 13px; color: #8fa3c8; margin-bottom: 40px; }
+  #wakeBtn {
+    width: 190px; height: 190px; border-radius: 50%;
+    border: none; cursor: pointer;
+    background: radial-gradient(circle at 35% 30%, #4f8ef7, #2563eb 60%, #1e40af);
+    box-shadow: 0 10px 40px rgba(37,99,235,.45), inset 0 -6px 16px rgba(0,0,0,.3);
+    color: #fff; font-size: 26px; font-weight: 700; letter-spacing: 2px;
+    transition: transform .1s, box-shadow .2s;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  }
+  #wakeBtn:active { transform: scale(.94); }
+  #wakeBtn:disabled { background: radial-gradient(circle at 35% 30%, #5a6b8c, #3a4a68); box-shadow: 0 6px 20px rgba(0,0,0,.3); cursor: default; }
+  #wakeBtn .icon { font-size: 44px; }
+  #status {
+    margin-top: 36px; font-size: 15px; min-height: 24px;
+    color: #9fb4d8; transition: color .3s;
+  }
+  #status.ok { color: #4ade80; }
+  #status.err { color: #f87171; }
+  #status.sent { color: #fbbf24; }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:7px; vertical-align:middle; background:#64748b; }
+  .dot.on { background:#4ade80; box-shadow:0 0 8px #4ade80; }
+  .foot { position: fixed; bottom: 18px; font-size: 11px; color: #4a5a78; }
+  @keyframes pulse { 0%{box-shadow:0 0 0 0 rgba(74,222,128,.5);} 70%{box-shadow:0 0 0 18px rgba(74,222,128,0);} 100%{box-shadow:0 0 0 0 rgba(74,222,128,0);} }
+  #wakeBtn.ready { animation: pulse 2s infinite; }
+</style>
+</head>
+<body>
+  <h1>远程唤醒电脑</h1>
+  <div class="sub">ESP32-S3 · MQTT 云端中转 · 无需 App</div>
+
+  <button id="wakeBtn" disabled onclick="wake()">
+    <span class="icon">&#9889;</span>
+    <span>唤醒</span>
+  </button>
+
+  <div id="status"><span class="dot" id="dot"></span>正在连接云端…</div>
+
+  <div class="foot">broker.emqx.io · 主题 esp32wake/laoban/pc</div>
+
+<script>
+// 端点候选：https 页面只能用 wss；http/file 页面先用 ws，失败自动换 wss。
+const ENDPOINTS = (location.protocol === "https:")
+  ? ["wss://broker.emqx.io:8084/mqtt"]
+  : ["ws://broker.emqx.io:8083/mqtt", "wss://broker.emqx.io:8084/mqtt"];
+let epIndex = 0;
+const SUBPROTOCOL = "mqtt";
+const TOPIC = "esp32wake/laoban/pc";
+const PAYLOAD = "1";
+
+let ws = null;
+let connected = false;
+
+const btn = document.getElementById("wakeBtn");
+const statusEl = document.getElementById("status");
+const dot = document.getElementById("dot");
+
+function setStatus(text, cls) {
+  statusEl.className = cls || "";
+  statusEl.innerHTML = '<span class="dot' + (cls === "ok" ? " on" : "") + '" id="dot"></span>' + text;
+}
+
+// ---- MQTT 报文构造（与已验证的 Python 版一致）----
+function encLen(n) {
+  const out = [];
+  do { let b = n % 128; n = Math.floor(n / 128); if (n > 0) b |= 0x80; out.push(b); } while (n > 0);
+  return out;
+}
+function utf8(s) { return Array.from(new TextEncoder().encode(s)); }
+function buildConnect(clientId) {
+  const cid = utf8(clientId);
+  const vh = [0x00,0x04,0x4D,0x51,0x54,0x54, 0x04, 0x02, 0x00,0x3C]; // "MQTT", lvl4, cleanSession, keepalive=60
+  vh.push((cid.length >> 8) & 0xFF, cid.length & 0xFF);
+  const all = vh.concat(cid);
+  return new Uint8Array([0x10].concat(encLen(all.length), all));
+}
+function buildPublish(topic, payload) {
+  const t = utf8(topic), p = utf8(payload);
+  const vh = [(t.length >> 8) & 0xFF, t.length & 0xFF].concat(t, p);
+  return new Uint8Array([0x30].concat(encLen(vh.length), vh));
+}
+
+let retryTimer = null;
+
+function connect() {
+  clearTimeout(retryTimer);
+  const url = ENDPOINTS[epIndex % ENDPOINTS.length];
+  setStatus("正在连接云端… (" + (epIndex % ENDPOINTS.length + 1) + "/" + ENDPOINTS.length + ")", "");
+  btn.disabled = true;
+  try { ws = new WebSocket(url, SUBPROTOCOL); } catch (e) {
+    setStatus("创建连接失败：" + e.message, "err");
+    epIndex++;
+    retryTimer = setTimeout(connect, 2500);
+    return;
+  }
+  ws.binaryType = "arraybuffer";
+  let gotConnack = false;
+
+  ws.onopen = function () {
+    const cid = "wake_" + Math.random().toString(36).slice(2, 10);
+    ws.send(buildConnect(cid));
+    setStatus("已连上，正在握手…", "");
+  };
+
+  ws.onmessage = function (e) {
+    const data = new Uint8Array(e.data);
+    const type = data[0] >> 4;
+    if (type === 2) { // CONNACK
+      gotConnack = true;
+      const rc = data[3];
+      if (rc === 0) {
+        connected = true;
+        btn.disabled = false;
+        btn.classList.add("ready");
+        setStatus("云端已就绪，点按钮唤醒电脑", "ok");
+      } else {
+        setStatus("云端拒绝连接 (rc=" + rc + ")", "err");
+      }
+    }
+  };
+
+  ws.onerror = function () { setStatus("连接出错，换线路重试…", "err"); };
+
+  ws.onclose = function () {
+    connected = false;
+    btn.disabled = true;
+    btn.classList.remove("ready");
+    if (!gotConnack) epIndex++;   // 这条线路没通，换下一条
+    setStatus("连接断开，3 秒后重连…", "err");
+    retryTimer = setTimeout(connect, 3000);
+  };
+}
+
+function wake() {
+  if (!connected || !ws || ws.readyState !== 1) { setStatus("还没连上，稍等…", "err"); return; }
+  ws.send(buildPublish(TOPIC, PAYLOAD));
+  setStatus("🚀 唤醒指令已发送！电脑正在开机…", "sent");
+  if (navigator.vibrate) navigator.vibrate(80);
+  setTimeout(function(){ if (connected) setStatus("云端已就绪，可再次唤醒", "ok"); }, 4000);
+}
+
+connect();
+</script>
+</body>
+</html>
